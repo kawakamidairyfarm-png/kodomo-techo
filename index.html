@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>こども手帳</title>
+<style>
+  body { font-family: 'Hiragino Kaku Gothic ProN', 'Meiryo', sans-serif; background: #f3f6f5; color: #222;
+         display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+  .box { text-align: center; padding: 24px; }
+  .err { background: #fff3f3; border: 1px solid #f0c2c2; color: #a33; border-radius: 14px; max-width: 420px; }
+</style>
+</head>
+<body>
+<div class="box" id="msg">読み込み中…</div>
+<script>
+(function () {
+  // こども手帳 API（Apps Script「こども手帳 API（GitHub Pages用）」デプロイ）
+  var API = 'https://script.google.com/macros/s/AKfycbxcc5zPu-Kmi98f73yGMXwKPZW98qhytbynQDblotweZYG9NfbFVoDxIj9Rx1vlSRFU/exec';
+
+  var params = new URLSearchParams(location.search);
+  var key = params.get('key') || '';
+  // キーを覚えておき、ホーム画面のアイコンから開いたときにも使えるようにする
+  try {
+    if (key) localStorage.setItem('kodomo_key', key);
+    else key = localStorage.getItem('kodomo_key') || '';
+  } catch (e) {}
+
+  function showError(text) {
+    var el = document.getElementById('msg');
+    el.className = 'box err';
+    el.textContent = text;
+  }
+
+  if (!key) { showError('専用のURLから開いてください。'); return; }
+
+  // Apps Script の google.script.run と同じ使い方ができる代わりの仕組み。
+  // ログイン情報（クッキー）は送らないので、子ども用アカウントでも止められない。
+  function shim(API) {
+    function call(action, args) {
+      return fetch(API, {
+        method: 'POST',
+        credentials: 'omit',
+        body: JSON.stringify({ action: action, args: args })
+      }).then(function (r) { return r.json(); });
+    }
+    function runner(h) {
+      return new Proxy({}, {
+        get: function (_, name) {
+          if (name === 'withSuccessHandler') return function (f) { return runner(Object.assign({}, h, { ok: f })); };
+          if (name === 'withFailureHandler') return function (f) { return runner(Object.assign({}, h, { ng: f })); };
+          if (name === 'withUserObject') return function (o) { return runner(Object.assign({}, h, { uo: o })); };
+          if (typeof name !== 'string') return undefined;
+          return function () {
+            var args = Array.prototype.slice.call(arguments);
+            call(name, args).then(function (j) {
+              if (j && j.ok) { if (h.ok) h.ok(j.result, h.uo); }
+              else if (h.ng) h.ng(new Error((j && j.error) || 'エラーが起きました'), h.uo);
+            }).catch(function () {
+              if (h.ng) h.ng(new Error('通信できませんでした。電波のよい所でもう一度ためしてください。'), h.uo);
+            });
+          };
+        }
+      });
+    }
+    window.google = { script: { run: runner({}), host: { close: function () {} } } };
+  }
+
+  fetch(API, {
+    method: 'POST',
+    credentials: 'omit',
+    body: JSON.stringify({ action: '__page', key: key })
+  })
+    .then(function (r) { return r.json(); })
+    .then(function (j) {
+      if (!j || !j.ok) {
+        try { localStorage.removeItem('kodomo_key'); } catch (e) {}
+        showError((j && j.error) || 'ひらけませんでした。');
+        return;
+      }
+      var inject = '<script>(' + shim.toString() + ')(' + JSON.stringify(API) + ');<\/script>';
+      var html = j.result;
+      if (/<head[^>]*>/i.test(html)) html = html.replace(/<head[^>]*>/i, function (m) { return m + inject; });
+      else html = inject + html;
+      document.open();
+      document.write(html);
+      document.close();
+    })
+    .catch(function () {
+      showError('通信できませんでした。電波のよい所でもう一度ためしてください。');
+    });
+})();
+</script>
+</body>
+</html>
