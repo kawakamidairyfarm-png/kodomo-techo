@@ -217,6 +217,7 @@
         writePage(r.html);
         return;
       }
+      if (!written && cpage && cpage.html) { B.fresh = r.data; writePage(cpage.html); return; }
       if (!written) { errorPage('ひらけませんでした。もう一度ためしてください。'); try { localStorage.removeItem(CK_PAGE); } catch (e) {} return; }
       if (r.data && B.deliver) B.deliver(r.data);
     })
@@ -228,8 +229,13 @@
       if (B.fail) B.fail(msg);
     });
 
-  // 前回の画面が控えてあれば、返事を待たずにすぐ表示する
-  if (cpage && cpage.html) writePage(cpage.html);
+  // 前回の画面が控えてあれば、返事を待たずにすぐ表示する。
+  // 入口ページの読み込みが終わってから書き換える（読み込みの途中で書くと、入口の「読み込み中…」が画面に残る）
+  function showCached() { if (!written && cpage && cpage.html) writePage(cpage.html); }
+  if (cpage && cpage.html) {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', showCached);
+    else showCached();
+  }
 
   // 書き換えたあとの画面で、診断表示を作り直す
   function diagBoot(DIAG_ON) {
