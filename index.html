@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
 <title>こども手帳</title>
 <style>
   body { font-family: 'Hiragino Kaku Gothic ProN', 'Meiryo', sans-serif; background: #f3f6f5; color: #222;
@@ -16,16 +17,56 @@
 <div class="box" id="msg">読み込み中…</div>
 <script>
 (function () {
-  // こども手帳 API（Apps Script「こども手帳 API（GitHub Pages用）」デプロイ）
+  // 接続先の Apps Script（本番：こども手帳 API／試験版：架空データの試験用デプロイ）
   var API = 'https://script.google.com/macros/s/AKfycbxcc5zPu-Kmi98f73yGMXwKPZW98qhytbynQDblotweZYG9NfbFVoDxIj9Rx1vlSRFU/exec';
+  var BANNER = '';   // 試験版だけ「試験版（架空データ）」などを入れる。本番は空。
+  // ブラウザにキーを覚えさせる場所。試験版は本番（kodomo_key）と別の名前にして混ざらないようにする。
+  var STORE = 'kodomo_key';
 
   var params = new URLSearchParams(location.search);
   var key = params.get('key') || '';
-  // キーを覚えておき、ホーム画面のアイコンから開いたときにも使えるようにする
+  var DIAG = params.get('diag') === '1';
   try {
-    if (key) localStorage.setItem('kodomo_key', key);
-    else key = localStorage.getItem('kodomo_key') || '';
+    if (key) localStorage.setItem(STORE, key);
+    else key = localStorage.getItem(STORE) || '';
   } catch (e) {}
+
+  // ===== 診断（?diag=1 のときだけ）：ページ表示・読み込み・保存を分けて記録する =====
+  var LOG = [];
+  function hostOf(u) { try { return new URL(u).host; } catch (e) { return '?'; } }
+  function diag(step, ok, detail) {
+    LOG.push({ t: new Date().toLocaleTimeString('ja-JP'), step: step, ok: ok, detail: detail || '' });
+    paintDiag();
+  }
+  function hostsSeen() {
+    try {
+      var hs = {};
+      performance.getEntriesByType('resource').forEach(function (e) { hs[hostOf(e.name)] = true; });
+      hs[location.host] = true;
+      return Object.keys(hs).join(', ');
+    } catch (e) { return '不明'; }
+  }
+  function paintDiag() {
+    if (!DIAG) return;
+    var el = document.getElementById('__diag');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = '__diag';
+      el.setAttribute('style', 'position:fixed;left:0;right:0;bottom:0;max-height:40vh;overflow:auto;z-index:99999;' +
+        'background:#17252a;color:#fff;font:12px/1.5 monospace;padding:8px 10px;');
+      (document.body || document.documentElement).appendChild(el);
+    }
+    el.innerHTML = '<b>診断（試験用）</b> 通信したホスト：' + hostsSeen() + '<br>' +
+      LOG.map(function (l) {
+        return l.t + ' ' + (l.ok ? '✅' : '❌') + ' ' + l.step + (l.detail ? '：' + String(l.detail).replace(/[<>&]/g, '') : '');
+      }).join('<br>');
+  }
+  function errKind(e) {
+    // fetch の TypeError は「通信が止められた／つながらない」。中身のエラーとは分ける
+    return (e && e.name === 'TypeError') ? '通信できない（' + hostOf(API) + ' への接続が止められたか、圏外）' : String(e && e.message || e);
+  }
+  // 診断の記録にキーを出さない（URLは表示しない）
+  if (DIAG) diag('① 入口ページの表示', true, location.host + location.pathname);
 
   function showError(text) {
     var el = document.getElementById('msg');
@@ -33,17 +74,67 @@
     el.textContent = text;
   }
 
-  if (!key) { showError('専用のURLから開いてください。'); return; }
+  if (!key) { showError('専用のURLから開いてください。'); diag('② 画面の受け取り', false, 'キーがありません'); return; }
 
-  // Apps Script の google.script.run と同じ使い方ができる代わりの仕組み。
-  // ログイン情報（クッキー）は送らないので、子ども用アカウントでも止められない。
-  function shim(API) {
+  // ===== 前回の画面とデータをこのスマホに控えておく（次に開くとき、待たずに表示するため） =====
+  var CK_PAGE = STORE + '_page', CK_DATA = STORE + '_data';
+  function readCache(name) {
+    try { var o = JSON.parse(localStorage.getItem(name) || 'null'); return (o && o.key === key) ? o : null; } catch (e) { return null; }
+  }
+  function writeCache(name, o) {
+    try { o.key = key; localStorage.setItem(name, JSON.stringify(o)); } catch (e) {}
+  }
+  function clearCache() {
+    try { localStorage.removeItem(CK_PAGE); localStorage.removeItem(CK_DATA); localStorage.removeItem(STORE); } catch (e) {}
+  }
+  function D(step, ok, detail) { var f = window.__kodomoDiag; if (f) f(step, ok, detail); }
+
+  // 最初のデータの受け渡し役（画面側の google.script.run から使う）
+  var cpage = readCache(CK_PAGE), cdata = readCache(CK_DATA);
+  var B = window.__kodomoBoot = { fresh: null, stale: cdata ? cdata.data : null, waiters: [], failed: null, used: false };
+
+  // google.script.run と同じ使い方ができる代わりの仕組み。ログイン情報（クッキー）は送らない。
+  function shim(API, DIAG_ON) {
+    var diagFn = DIAG_ON ? window.__kodomoDiag : null;
+    var B = window.__kodomoBoot;
     function call(action, args) {
-      return fetch(API, {
-        method: 'POST',
-        credentials: 'omit',
-        body: JSON.stringify({ action: action, args: args })
-      }).then(function (r) { return r.json(); });
+      return fetch(API, { method: 'POST', credentials: 'omit', body: JSON.stringify({ action: action, args: args }) })
+        .then(function (r) { return r.json(); });
+    }
+    function label(name) {
+      return { getChildData: '③ データの読み込み', toggleTask: '④ 保存（チェック）' }[name] || ('④ 保存（' + name + '）');
+    }
+    function pill(text) {
+      var el = document.getElementById('__kdpill');
+      if (!text) { if (el) el.remove(); var r = document.getElementById('root'); if (r) r.classList.remove('kd-stale'); return; }
+      if (!el) {
+        el = document.createElement('div');
+        el.id = '__kdpill';
+        el.setAttribute('style', 'position:fixed;top:8px;right:8px;z-index:9999;background:rgba(23,37,42,.85);color:#fff;' +
+          'font-size:12px;padding:4px 10px;border-radius:999px;pointer-events:none;');
+        document.body.appendChild(el);
+      }
+      el.textContent = text;
+      var r2 = document.getElementById('root'); if (r2) r2.classList.add('kd-stale');
+    }
+    // 最初のデータ：届いていればすぐ渡す。まだなら前回の控えを先に見せて、届いたら差し替える
+    B.deliver = function (data) {
+      B.fresh = data;
+      var ws = B.waiters; B.waiters = [];
+      pill('');
+      ws.forEach(function (h) { if (diagFn) diagFn('③ データの読み込み', true, ''); if (h.ok) h.ok(data, h.uo); });
+    };
+    B.fail = function (msg) {
+      var ws = B.waiters; B.waiters = [];
+      if (B.staleShown) { pill('通信できませんでした（前回の内容です）'); return; }
+      ws.forEach(function (h) { if (diagFn) diagFn('③ データの読み込み', false, msg); if (h.ng) h.ng(new Error(msg), h.uo); });
+    };
+    function firstData(h) {
+      B.used = true;
+      if (B.fresh) { if (diagFn) diagFn('③ データの読み込み', true, ''); if (h.ok) h.ok(B.fresh, h.uo); return; }
+      if (B.failed) { B.fail(B.failed); return; }
+      B.waiters.push(h);
+      if (B.stale && h.ok) { B.staleShown = true; h.ok(B.stale, h.uo); pill('最新に更新中…'); }
     }
     function runner(h) {
       return new Proxy({}, {
@@ -54,10 +145,16 @@
           if (typeof name !== 'string') return undefined;
           return function () {
             var args = Array.prototype.slice.call(arguments);
+            if (name === 'getChildData' && !B.used) { firstData(h); return; }
             call(name, args).then(function (j) {
-              if (j && j.ok) { if (h.ok) h.ok(j.result, h.uo); }
-              else if (h.ng) h.ng(new Error((j && j.error) || 'エラーが起きました'), h.uo);
-            }).catch(function () {
+              if (j && j.ok) {
+                if (diagFn) diagFn(label(name), true, '');
+                if (j.result && j.result.tasks) { try { localStorage.setItem(B.cacheName, JSON.stringify({ key: B.key, data: j.result })); } catch (e) {} }
+                if (h.ok) h.ok(j.result, h.uo);
+              }
+              else { if (diagFn) diagFn(label(name), false, (j && j.error) || 'エラー'); if (h.ng) h.ng(new Error((j && j.error) || 'エラーが起きました'), h.uo); }
+            }).catch(function (e) {
+              if (diagFn) diagFn(label(name), false, (e && e.name === 'TypeError') ? '通信できない' : String(e));
               if (h.ng) h.ng(new Error('通信できませんでした。電波のよい所でもう一度ためしてください。'), h.uo);
             });
           };
@@ -66,30 +163,101 @@
     }
     window.google = { script: { run: runner({}), host: { close: function () {} } } };
   }
+  window.__kodomoDiag = diag;
+  B.cacheName = CK_DATA; B.key = key;
 
-  fetch(API, {
-    method: 'POST',
-    credentials: 'omit',
-    body: JSON.stringify({ action: '__page', key: key })
-  })
+  var written = false;
+  function writePage(html) {
+    written = true;
+    // 診断の関数と記録は、画面を書き換えたあとも引き継ぐ
+    var keep = '<script>window.__kodomoDiagLog=' + JSON.stringify(LOG) + ';<\/script>';
+    var inject = keep + '<style>.kd-stale{pointer-events:none;}</style>' +
+                 '<script>(' + diagBoot.toString() + ')(' + JSON.stringify(DIAG) + ');<\/script>' +
+                 '<script>(' + shim.toString() + ')(' + JSON.stringify(API) + ',' + JSON.stringify(DIAG) + ');<\/script>';
+    if (BANNER) inject += '<script>document.addEventListener("DOMContentLoaded",function(){var b=document.createElement("div");b.textContent=' + JSON.stringify(BANNER) +
+      ';b.setAttribute("style","background:#f0ad4e;color:#222;text-align:center;font-weight:bold;padding:6px;border-radius:8px;margin-bottom:10px;");var w=document.querySelector(".wrap");if(w)w.insertBefore(b,w.firstChild);});<\/script>';
+    if (/<head[^>]*>/i.test(html)) html = html.replace(/<head[^>]*>/i, function (m) { return m + inject; });
+    else html = inject + html;
+    document.open();
+    document.write(html);
+    document.close();
+  }
+  function errorPage(text) {
+    if (!written) { showError(text); return; }
+    document.open();
+    document.write('<!DOCTYPE html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
+      '<div style="font-family:sans-serif;max-width:420px;margin:30vh auto 0;padding:24px;background:#fff3f3;border:1px solid #f0c2c2;color:#a33;border-radius:14px;text-align:center;">' +
+      String(text).replace(/[<>&]/g, '') + '</div>');
+    document.close();
+  }
+
+  // 画面とデータを1回の通信で受け取る（画面が前回と同じなら、画面の中身は送られてこない）
+  fetch(API, { method: 'POST', credentials: 'omit', body: JSON.stringify({ action: '__boot', key: key, have: cpage ? cpage.h : '' }) })
     .then(function (r) { return r.json(); })
     .then(function (j) {
       if (!j || !j.ok) {
-        try { localStorage.removeItem('kodomo_key'); } catch (e) {}
-        showError((j && j.error) || 'ひらけませんでした。');
+        clearCache();
+        D('② 画面の受け取り', false, (j && j.error) || '不明');
+        errorPage((j && j.error) || 'ひらけませんでした。');
         return;
       }
-      var inject = '<script>(' + shim.toString() + ')(' + JSON.stringify(API) + ');<\/script>';
-      var html = j.result;
-      if (/<head[^>]*>/i.test(html)) html = html.replace(/<head[^>]*>/i, function (m) { return m + inject; });
-      else html = inject + html;
-      document.open();
-      document.write(html);
-      document.close();
+      var r = j.result || {};
+      D('② 画面の受け取り（Apps Script）', true, hostOf(API));
+      if (r.data) writeCache(CK_DATA, { data: r.data });
+      if (r.html) {
+        writeCache(CK_PAGE, { h: r.h, html: r.html });
+        if (written) {
+          // アプリが新しくなっていた：新しい画面で開き直す（続けて何度も開き直さないよう、1分に1回まで）
+          var last = 0; try { last = Number(sessionStorage.getItem('kd_reload') || 0); } catch (e) {}
+          if (Date.now() - last > 60000) { try { sessionStorage.setItem('kd_reload', String(Date.now())); } catch (e) {} location.reload(); return; }
+          if (r.data && B.deliver) B.deliver(r.data);
+          return;
+        }
+        B.fresh = r.data;
+        writePage(r.html);
+        return;
+      }
+      if (!written) { errorPage('ひらけませんでした。もう一度ためしてください。'); try { localStorage.removeItem(CK_PAGE); } catch (e) {} return; }
+      if (r.data && B.deliver) B.deliver(r.data);
     })
-    .catch(function () {
-      showError('通信できませんでした。電波のよい所でもう一度ためしてください。');
+    .catch(function (e) {
+      D('② 画面の受け取り（Apps Script）', false, errKind(e));
+      var msg = '通信できませんでした。電波のよい所でもう一度ためしてください。';
+      if (!written) { showError(msg); return; }
+      B.failed = msg;
+      if (B.fail) B.fail(msg);
     });
+
+  // 前回の画面が控えてあれば、返事を待たずにすぐ表示する
+  if (cpage && cpage.html) writePage(cpage.html);
+
+  // 書き換えたあとの画面で、診断表示を作り直す
+  function diagBoot(DIAG_ON) {
+    if (!DIAG_ON) { window.__kodomoDiag = null; return; }
+    var LOG = window.__kodomoDiagLog || [];
+    function hostOf(u) { try { return new URL(u).host; } catch (e) { return '?'; } }
+    function paint() {
+      var el = document.getElementById('__diag');
+      if (!el) {
+        if (!document.body) return;
+        el = document.createElement('div');
+        el.id = '__diag';
+        el.setAttribute('style', 'position:fixed;left:0;right:0;bottom:0;max-height:40vh;overflow:auto;z-index:99999;' +
+          'background:#17252a;color:#fff;font:12px/1.5 monospace;padding:8px 10px;');
+        document.body.appendChild(el);
+      }
+      var hs = {};
+      try { performance.getEntriesByType('resource').forEach(function (e) { hs[hostOf(e.name)] = true; }); } catch (e) {}
+      hs[location.host] = true;
+      el.innerHTML = '<b>診断（試験用）</b> 通信したホスト：' + Object.keys(hs).join(', ') + '<br>' +
+        LOG.map(function (l) { return l.t + ' ' + (l.ok ? '✅' : '❌') + ' ' + l.step + (l.detail ? '：' + String(l.detail).replace(/[<>&]/g, '') : ''); }).join('<br>');
+    }
+    window.__kodomoDiag = function (step, ok, detail) {
+      LOG.push({ t: new Date().toLocaleTimeString('ja-JP'), step: step, ok: ok, detail: detail || '' });
+      paint();
+    };
+    document.addEventListener('DOMContentLoaded', paint);
+  }
 })();
 </script>
 </body>
